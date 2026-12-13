@@ -1,0 +1,134 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact: ${{ steps.version.outputs.artifact }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content version.txt -TotalCount 1).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version.txt must look like 1.2.3, got '$version'" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version.txt ($version)"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "artifact=LocalStorage-$version-setup" >> $env:GITHUB_OUTPUT
+
+      - name: Install Qt 6.8.0 and MinGW 13.1
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.0'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_mingw'
+          dir: 'C:\'
+          tools: 'tools_mingw1310,qt.tools.win64_mingw1310'
+          cache: true
+
+      - name: Locate toolchain
+        shell: pwsh
+        run: |
+          $qtDir = if ($env:QT_ROOT_DIR) { $env:QT_ROOT_DIR } else { 'C:\Qt\6.8.0\mingw_64' }
+          $qtDir = (Resolve-Path $qtDir).Path
+          $minGW = Join-Path (Split-Path (Split-Path $qtDir)) 'Tools\mingw1310_64\bin'
+          foreach ($p in @("$qtDir\bin\qmake.exe", "$qtDir\bin\windeployqt.exe",
+                           "$qtDir\translations\qtbase_uk.qm", "$minGW\mingw32-make.exe", "$minGW\g++.exe")) {
+            if (-not (Test-Path $p)) { throw "Not found: $p" }
+          }
+          & "$minGW\g++.exe" --version
+          if ($LASTEXITCODE) { throw "g++ does not run" }
+          "QT_DIR=$qtDir" >> $env:GITHUB_ENV
+          "MINGW_BIN=$minGW" >> $env:GITHUB_ENV
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "choco install innosetup failed" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "ISCC.exe (Inno Setup 6) not found" }
+          if (-not (Test-Path (Join-Path (Split-Path $iscc) 'Languages\Ukrainian.isl'))) {
+            throw "Ukrainian.isl is missing next to $iscc"
+          }
+          Write-Host "ISCC: $iscc $((Get-Item $iscc).VersionInfo.ProductVersion)"
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & .\installer\build.ps1 -QtDir $env:QT_DIR -MinGW $env:MINGW_BIN -Iscc $env:ISCC
+          $setup = "dist\${{ steps.version.outputs.artifact }}.exe"
+          if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+          Get-Item $setup | Format-Table Name, Length -AutoSize
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: dist/${{ steps.version.outputs.artifact }}.exe
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  release:
+    name: Draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Create or update draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          FILE: dist/${{ needs.build.outputs.artifact }}.exe
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" --draft --verify-tag --title "LocalStorage $VERSION" --notes ""
+          fi

@@ -1,0 +1,17 @@
+# build output
+build-*/
+debug/
+release/
+*.o
+Makefile*
+# installers made by installer/build.ps1
+dist/
+.qmake.stash
+object_script.*
+# per-machine Qt Creator settings
+*.pro.user
+*.pro.user.*
+
+# local tests
+tests/
+*.stackdump
